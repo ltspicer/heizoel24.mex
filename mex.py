@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 
 ###################################################################################################
-#################################             V2.9               ##################################
+#################################             V3.0               ##################################
 #################################  MEX-Daten per MQTT versenden  ##################################
 #################################   (C) 2026 Daniel Luginbühl    ##################################
 ###################################################################################################
@@ -50,9 +50,8 @@ CREATE_JSON = True              # True erstellt:
                                 #   OilUsage.json
                                 #   Items.json
 
-JSON_PATH = ""                  # Pfad für die Json Datei.
-                                # Standardpfad ist ein Unterverzeichnis "data" beim Script.
-                                # Sonst zBsp.: JSON_PATH = "/home/pi/"
+JSON_PATH = ""                  # Pfad für die Json Datei. Standardpfad ist bei Script.
+                                # sonst zBsp.: JSON_PATH = "/home/pi/"
 
 DELAY = False                   # Auf True setzen, wenn der MQTT Broker nur die 1. Zeile empfängt
 DEBUG = False                   # True = Debug Infos auf die Konsole.
@@ -139,89 +138,136 @@ def send_mqtt(client, topic, wert):
     """Send MQTT"""
     client.publish("MEX/" + str(MEX_ID) + "/" + topic, wert, 0, True)
 
+API_HOSTS = (
+    "https://www.heizoel24.de",
+    "https://www.heizoel24.at",
+    "https://www.heizoel24.ch",
+)
+
+
+def api_get(path, auth_token, auth_cookie="", retry_empty=False):
+    """API-Aufruf mit den beobachteten Länder-Domains und Bearer-Token"""
+    last_error = "unbekannt"
+    empty_response = None
+    for index, host in enumerate(API_HOSTS):
+        headers = {"Accept": "application/json"}
+        if auth_token:
+            headers["Authorization"] = "Bearer " + auth_token
+        if auth_cookie and host == "https://www.heizoel24.de":
+            headers["Cookie"] = auth_cookie
+        try:
+            reply = requests.get(host + path, headers=headers, timeout=5)
+            if reply.status_code == 200:
+                if retry_empty and index < len(API_HOSTS) - 1:
+                    try:
+                        if isinstance(reply.json(), list) and not reply.json():
+                            empty_response = reply
+                            continue
+                    except ValueError:
+                        pass
+                return reply
+            last_error = "Status " + str(reply.status_code)
+        except requests.RequestException as error:
+            last_error = str(error)
+        if DEBUG:
+            print(host, path, last_error)
+    if empty_response is not None:
+        return empty_response
+    if DEBUG:
+        print("API-Aufruf auf .de, .at und .ch fehlgeschlagen:", last_error)
+    return "error"
+
+
 def login():
-    """Login to Heizoel24 server"""
+    """Website-Login für Session-Cookie und Bearer-Token"""
     if DEBUG:
         print("Login in...")
-    url = "https://api.heizoel24.de/app/api/app/Login"
-    new_headers = {"Content-type": "application/json"}
-    reply = requests.post(
-        url, json = { "Password" : PASSWORD, "Username" : USERNAME}, headers=new_headers, timeout=5
-    )
+    headers = {"Content-Type": "application/json"}
+    auth_cookie = ""
+    session_id = None
+    legacy_login_ok = False
 
-    return_flag = False
-    if reply.status_code == 200:
+    # Beibehalten für den bereits verwendeten MEX-Dashboard-Aufruf.
+    try:
+        reply = requests.post(
+            "https://www.heizoel24.de/api/account/anmelden",
+            json={"Login": {"UserName": USERNAME, "Password": PASSWORD}},
+            headers=headers,
+            timeout=5,
+        )
+        if reply.status_code == 200 and reply.json().get("Success"):
+            auth_cookie = "; ".join(
+                name + "=" + value for name, value in reply.cookies.items()
+            )
+            session_id = reply.json().get("SessionId")
+            legacy_login_ok = True
+        elif DEBUG:
+            print("Legacy-Login lieferte keine Session.")
+    except requests.RequestException as error:
+        if DEBUG:
+            print("Legacy-Login fehlgeschlagen:", error)
+
+    auth_token = ""
+    for host in API_HOSTS:
+        try:
+            reply = requests.post(
+                host + "/api/account/jwt/anmelden",
+                json={"UserName": USERNAME, "Password": PASSWORD},
+                headers=headers,
+                timeout=5,
+            )
+            if reply.status_code == 200:
+                reply_json = reply.json()
+                if reply_json.get("success") and reply_json.get("token"):
+                    auth_token = reply_json["token"]
+                    break
+            if DEBUG:
+                print("Web-Token nicht von", host, "erhalten.")
+        except requests.RequestException as error:
+            if DEBUG:
+                print("Web-Token von", host, "fehlgeschlagen:", error)
+
+    if legacy_login_ok or auth_token:
         if DEBUG:
             print("Login OK")
-        reply_json = json.loads(reply.text)
-        if reply_json["ResultCode"] == 0:
-            session_id = reply_json["SessionId"]
-            if DEBUG:
-                print("Session ID: " + session_id)
-            return_flag = True
-        else:
-            if DEBUG:
-                print("ResultCode nicht 0. Keine Session ID erhalten!")
-    else:
-        if DEBUG:
-            print("Login fehlgeschlagen! Heizoel24 Login Status Code: " + str(reply.status_code))
-    return return_flag, session_id
+        return True, session_id, auth_token, auth_cookie
+    if DEBUG:
+        print("Login fehlgeschlagen. Keine gültige Session oder kein Bearer-Token erhalten.")
+    return False, None, "", ""
+
 
 def mex():
-    """MEX Daten holen"""
-    login_status, session_id = login()
+    """MEX-Daten holen"""
+    login_status, session_id, auth_token, auth_cookie = login()
     if not login_status:
-        return "error"
+        return "error", "", ""
     if DEBUG:
         print("Refresh sensor data cache...")
-    url = "https://api.heizoel24.de/app/api/app/GetDashboardData/"\
-          + session_id + "/1/" + str(MEX_ID) + "/False"
-    reply = requests.get(url, timeout=5)
-    if reply.status_code == 200:
-        if DEBUG:
-            print("MEX ID:", MEX_ID)
-            print("Daten wurden empfangen")
-        sensor_data = reply
-    else:
-        if DEBUG:
-            print("Heizoel24 GetDashboardData > Status Code: " + str(reply.status_code))
-        sensor_data = "error"   # Fehler. Keine Daten empfangen.
-
+    reply = api_get("/api/customer/mex/dashboard/get", auth_token, auth_cookie)
+    if reply == "error":
+        return "error", auth_token, auth_cookie
     if DEBUG:
-        print("GetOilUsage")
-    url = "https://api.heizoel24.de/app/api/app/GetOilUsage/"\
-          + session_id + "/False"
-    reply = requests.get(url, timeout=5)
-    if reply.status_code == 200:
-        if DEBUG:
-            print("MEX ID:", MEX_ID)
-            print("Daten wurden empfangen")
-        oil_usage = reply
-    else:
-        if DEBUG:
-            print("Heizoel24 GetOilUsage > Status Code: " + str(reply.status_code))
-        oil_usage = "error"   # Fehler. Keine Daten empfangen.
+        print("MEX Dashboard-Daten wurden empfangen")
+    return reply, auth_token, auth_cookie
 
-    yearly_oil_usage = reply.json()
 
-    return sensor_data, session_id, oil_usage, yearly_oil_usage
-
-def future_oil_levels(sensor_id, session_id):
+def future_oil_levels(sensor_id, auth_token, auth_cookie):
     """Berechnete zukünftige Oelstände holen"""
     if DEBUG:
         print("Hole zukünftige Oelstände...")
-    url = "https://api.heizoel24.de/app/api/app/measurement/CalculateRemaining/"\
-          + session_id + "/" + str(sensor_id) + "/False"
-    reply = requests.get(url, timeout=5)
-    if reply.status_code == 200:
-        if DEBUG:
-            print("Berechnete zukünftige Oelstände wurden empfangen")
-        zukunfts_daten = reply
-    else:
-        if DEBUG:
-            print("Heizoel24 Oelstände > Status Code: " + str(reply.status_code))
-        zukunfts_daten = "error"   # Fehler. Keine Daten empfangen.
-    return zukunfts_daten
+    path = "/api/customer/dashboard/tank/remaining-curve?sensorId=" + str(sensor_id)
+    reply = api_get(path, auth_token, auth_cookie)
+    if reply != "error" and DEBUG:
+        print("Berechnete zukünftige Oelstände wurden empfangen")
+    return reply
+
+
+def oil_usage_data(sensor_id, auth_token, auth_cookie):
+    """Verbrauchsdaten holen"""
+    if DEBUG:
+        print("GetOilUsage")
+    path = "/api/customer/dashboard/tank/oil-usage?sensorId=" + str(sensor_id)
+    return api_get(path, auth_token, auth_cookie, retry_empty=True)
 
 def calc_annual_for(entries, year, reference_month):
     """Stichtag bestimmen (1. des Folgemonats)"""
@@ -289,7 +335,7 @@ def main():
             print(error)
             exit(1)
 
-    daten, session_id, oil_usage, yearly_oil_usage = mex()
+    daten, auth_token, auth_cookie = mex()
     if daten == "error":
         if DEBUG:
             print("Fehler. Keine Daten empfangen.")
@@ -308,12 +354,6 @@ def main():
         #print(daten)
         print_all_keys(daten)
         print()
-        print("---------------------")
-        print("JSON-OilUsage:")
-        print("==============")
-        print()
-        print(oil_usage.json())
-        print()
     for n, pricing_forecast in enumerate(pricing_forecast):
         if DEBUG:
             print(pricing_forecast + ":", daten[pricing_forecast])
@@ -328,8 +368,16 @@ def main():
         if DELAY:
             time.sleep(0.05)
 
-    daten = daten["Items"]
-    daten = daten[0]
+    items_data = daten.get("Items", [])
+    if not isinstance(items_data, list) or not items_data:
+        print("HeizOel24 hat keine MEX-Einträge geliefert.")
+        if MQTT_ACTIVE:
+            send_mqtt(client, "Items/DataReceived", False)
+            client.disconnect()
+        return
+    if len(items_data) > 1 and DEBUG:
+        print("Mehrere MEX-Einträge empfangen. Verwende den ersten Eintrag.")
+    daten = items_data[0]
 
     battery = daten.get("Battery", 0)
     try:
@@ -372,29 +420,63 @@ def main():
         if DELAY:
             time.sleep(0.05)
 
-    zukunfts_daten = future_oil_levels(sensor_id, session_id)
+    zukunfts_reply = future_oil_levels(sensor_id, auth_token, auth_cookie)
 
-    if zukunfts_daten == "error":
+    if zukunfts_reply == "error":
         if DEBUG:
             print("Fehler. Keine Daten empfangen.")
-            return
+        if MQTT_ACTIVE:
+            send_mqtt(client, "Items/DataReceived", False)
+            client.disconnect()
+        return
 
-    zukunfts_daten = zukunfts_daten.json()
-    oil_usage = oil_usage.json()
+    zukunfts_daten = zukunfts_reply.json()
+    oil_usage_reply = oil_usage_data(sensor_id, auth_token, auth_cookie)
+    if oil_usage_reply == "error":
+        if DEBUG:
+            print("OilUsage konnte nicht geladen werden.")
+        oil_usage_raw = []
+    else:
+        oil_usage_raw = oil_usage_reply.json()
+    if DEBUG:
+        print("JSON-OilUsage:")
+        print("==============")
+        print_all_keys(oil_usage_raw)
+        print()
 
     if CREATE_JSON:
         json_object = json.dumps(zukunfts_daten, indent=4)
         with open(JSON_PATH + "CalculatedRemaining.json","w", encoding="utf-8") as datei:
             datei.write(json_object)
-        json_object = json.dumps(oil_usage, indent=4)
+        json_object = json.dumps(oil_usage_raw, indent=4)
         with open(JSON_PATH + "OilUsage.json","w", encoding="utf-8") as datei:
             datei.write(json_object)
         json_object = json.dumps(daten, indent=4)
         with open(JSON_PATH + "Items.json","w", encoding="utf-8") as datei:
             datei.write(json_object)
 
-    zukunfts_daten = zukunfts_daten["ConsumptionCurveResult"]
-    oil_usage = oil_usage["Values"]
+    curve_data = zukunfts_daten.get("ConsumptionCurveResult", {})
+    if isinstance(curve_data, list):
+        curve_data = {
+            entry["DateTime"]: entry["Value"]
+            for entry in curve_data
+            if isinstance(entry, dict) and isinstance(entry.get("DateTime"), str)
+        }
+    zukunfts_daten = curve_data if isinstance(curve_data, dict) else {}
+
+    if isinstance(oil_usage_raw, list):
+        oil_usage = {
+            entry.get("TimeStamp", entry.get("DateTime")): entry["Usage"]
+            for entry in oil_usage_raw
+            if isinstance(entry, dict)
+            and entry.get("IsSeparator") is not True
+            and isinstance(entry.get("TimeStamp", entry.get("DateTime")), str)
+            and "Usage" in entry
+        }
+    elif isinstance(oil_usage_raw, dict):
+        oil_usage = oil_usage_raw.get("Values", {})
+    else:
+        oil_usage = {}
 
     n = 0
     for key in zukunfts_daten:
@@ -423,9 +505,9 @@ def main():
 
     # Jahresverbrauchs Berechnung
 
-    if REFERENCE_MONTH != 0:
+    if REFERENCE_MONTH != 0 and oil_usage:
         entries = []
-        for date_str, value in yearly_oil_usage["Values"].items():
+        for date_str, value in oil_usage.items():
             y, m, _ = date_str.split("T")[0].split("-")
             entries.append({
                 "date": datetime(int(y), int(m), 1),  # Monatsanfang

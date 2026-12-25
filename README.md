@@ -35,6 +35,10 @@ Zum einrichten, DEBUG auf True setzen.
 
 ## Changelog
 
+### V3.0 (2026-12-25)
+
+- Auf neues heizoel24 Login und json Handling angepasst
+
 ### V2.9 (2026-09-25)
 
 - JSON_PATH: Standard Unterverzeichnis "data" bei Script
